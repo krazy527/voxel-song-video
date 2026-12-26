@@ -60,12 +60,28 @@ function Need-Tool([string]$Exe, [string]$Hint) {
   if (-not (Get-Command $Exe -ErrorAction SilentlyContinue)) { Fail "'$Exe' not found. $Hint" }
 }
 
-# Run a native program on a file path, stream its output to the screen and $Log, fail on a non-zero exit.
-function Invoke-Logged([string]$Exe, [string[]]$Arguments, [string]$What, [string]$Log) {
+# Run a native program on a file path, stream its output to the screen and $LogPath, fail on a non-zero exit.
+function Invoke-Logged([string]$Exe, [string[]]$Arguments, [string]$What, [string]$LogPath) {
   $cmd = "$Exe " + (($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' ')
   Say ("{0}: {1}" -f $What, $cmd) 'DarkGray'
-  & $Exe @Arguments 2>&1 | ForEach-Object { "$_".TrimEnd(); [IO.File]::AppendAllText($Log, "$($_.ToString().TrimEnd())`r`n", [Text.Encoding]::UTF8) }
-  if ($LASTEXITCODE -ne 0) { Fail "$What failed (exit code $LASTEXITCODE). Log: $Log" }
+  # Write-Host (not bare strings): output must never leak into the caller's return value.
+  & $Exe @Arguments 2>&1 | ForEach-Object {
+    $line = "$_".TrimEnd()
+    # HyperFrames 0.10 prints a harmless StaticGuard complaint about window.__timelines; the templates
+    # are canvas films driven by hf-seek events, so hide only that line.
+    if ($line -match '^\[StaticGuard\] Invalid HyperFrame contract') { return }
+    Write-Host $line
+    [IO.File]::AppendAllText($LogPath, $line + "`r`n", [Text.Encoding]::UTF8)
+  }
+  if ($LASTEXITCODE -ne 0) { Fail "$What failed (exit code $LASTEXITCODE). Log: $LogPath" }
+}
+
+# UTF-8 file read/write without BOM: Windows PowerShell 5.1 reads BOM-less files as ANSI, which
+# breaks Hindi / Devanagari text in film.js (city template) and adds a BOM back on Set-Content.
+function Read-Utf8([string]$Path) { return [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) }
+function Write-Utf8([string]$Path, [string]$Text) {
+  try { [IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($false))) }
+  catch { Fail "Could not write '$Path'. $_" }
 }
 
 function Get-MediaSeconds([string]$Path) {
@@ -75,17 +91,11 @@ function Get-MediaSeconds([string]$Path) {
   return [double]::Parse(("$out" -split "`n")[0].Trim(), [Globalization.CultureInfo]::InvariantCulture)
 }
 
-# Scene start times from templates/sky/film.js (the SC array).
-function Get-SkyScenes([string]$FilmJs) {
-  $text = Get-Content -LiteralPath $FilmJs -Raw
-  # the sky template writes "const SC=[{a:0,m:'violet'"); the city template uses other arrays and is handled in Get-SceneTimes
-  $i = $text.IndexOf('const SC=['); if ($i -lt 0) { return @() }
-  if ($text.Substring($i, 40) -notmatch '^const SC=\[\s*(?:0,\s*)?\{') { return @() }
-  $j = $text.IndexOf('const at=', $i); if ($j -lt 0) { return @() }
-  $re = [regex]'\{a:([0-9.]+)(?:,e:[0-9.]+)?,m:'
-  $ms = $re.Matches($text.Substring($i, $j - $i))
-  $t = @(); foreach ($m in $ms) { $t += [double]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture) }
-  return , $t
+function Get-CompositionSeconds([string]$Project) {
+  $index = Join-Path $Project 'index.html'
+  $duration = [regex]::Match((Read-Utf8 $index), 'data-duration="([0-9.]+)"')
+  if (-not $duration.Success) { Fail "No data-duration in $index" }
+  return [double]::Parse($duration.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture)
 }
 
 # Resolve a project folder (never a template itself unless that is literally what was asked for).
@@ -108,54 +118,59 @@ function Invoke-New([string]$Project, [string]$SongPath, [string]$Which, [double
   $proj = [IO.Path]::GetFullPath($proj).TrimEnd('\', '/')
   if (Test-Path -LiteralPath (Join-Path $proj 'index.html')) { Fail "'$proj' already has an index.html. Pick another -Name or edit it in place." }
   if (-not $SongPath) { Fail "Give the song: -Song <path to mp3/wav>" }
-  if (-not (Test-Path -LiteralPath $SongPath)) { Fail "Song not found: $SongPath" }
+  if (-not (Test-Path -LiteralPath $SongPath -PathType Leaf)) { Fail "Song not found: $SongPath" }
   $SongPath = (Resolve-Path -LiteralPath $SongPath).Path
 
-  New-Item -ItemType Directory -Force -Path $proj | Out-Null
-  Copy-Item -Path (Join-Path $tpl '*') -Destination $proj -Recurse -Force
-  Copy-Item -LiteralPath $SongPath -Destination (Join-Path $proj 'assets\song.mp3') -Force
-  Say "Copied template + song to $proj"
-
-  $index = Join-Path $proj 'index.html'
-  $html = Get-Content -LiteralPath $index -Raw
+  $html = Read-Utf8 (Join-Path $tpl 'index.html')
   $old = [regex]::Match($html, 'data-duration="([0-9.]+)"')
-  if (-not $old.Success) { Fail "No data-duration in $index" }
+  if (-not $old.Success) { Fail "No data-duration in $tpl\index.html" }
   $oldDur = $old.Groups[1].Value
-  $newDur = $Wanted
-  if (-not $newDur -or $newDur -le 0) {
-    $songSec = Get-MediaSeconds (Join-Path $proj 'assets\song.mp3')
-    Say ("Song length: {0:0.00} s (template was {1})" -f $songSec, $oldDur)
-    if ($songSec -gt 75) { Say "WARNING: songs longer than ~75 s render slowly and the skill suggests a 30-75 s part." 'Yellow' }
-    $newDur = [Math]::Floor($songSec * 30) / 30          # whole frames at 30 fps, never longer than the song
-    if ($newDur -lt 1) { Fail "Song is too short." }
+  $songSec = Get-MediaSeconds $SongPath
+  Say ("Song length: {0:0.00} s (template was {1})" -f $songSec, $oldDur)
+  $newDur = if ($Wanted -gt 0) { $Wanted } else { [Math]::Floor($songSec * 30) / 30 }
+  if ($Wanted -le 0 -and $newDur -lt 1) { Fail "Song is too short. Use -Duration to set the composition length explicitly." }
+  if ($newDur -gt 75) { Say "WARNING: compositions longer than ~75 s render slowly." 'Yellow' }
+  $isMp3 = [IO.Path]::GetExtension($SongPath) -eq '.mp3'
+  if (-not $isMp3) { Need-Tool 'ffmpeg' 'Install FFmpeg to convert the input audio to MP3.' }
+
+  New-Item -ItemType Directory -Force -Path $proj -ErrorAction Stop | Out-Null
+  $audioDir = Join-Path $proj 'assets'
+  New-Item -ItemType Directory -Force -Path $audioDir -ErrorAction Stop | Out-Null
+  $audioPath = Join-Path $audioDir 'song.mp3'
+  if ($isMp3) {
+    Copy-Item -LiteralPath $SongPath -Destination $audioPath -Force -ErrorAction Stop
+  } else {
+    & ffmpeg -v error -y -i $SongPath -map 0:a:0 -c:a libmp3lame -q:a 2 $audioPath
+    if ($LASTEXITCODE -ne 0) { Fail "Could not convert '$SongPath' to MP3." }
   }
+  Get-ChildItem -LiteralPath $tpl | Where-Object { $_.Name -notin @('assets', 'index.html') } |
+    Copy-Item -Destination $proj -Recurse -Force -ErrorAction Stop
+  Get-ChildItem -LiteralPath (Join-Path $tpl 'assets') | Where-Object Name -ne 'song.mp3' |
+    Copy-Item -Destination $audioDir -Recurse -Force -ErrorAction Stop
   $durText = $newDur.ToString('0.###', [Globalization.CultureInfo]::InvariantCulture)
   $html = $html -replace 'data-duration="[0-9.]+"', ('data-duration="{0}"' -f $durText)
-  Set-Content -LiteralPath $index -Value $html -Encoding UTF8 -NoNewline
-  Say "index.html: data-duration -> $durText (both places)"
 
   # film.js: the two end times (sky template: "(SC[i+1]||{a:74.4}).a" and a "cl(T+...,0,74.4)" clamp)
   # plus an optional per-scene end "e" (e.g. {a:69.2,e:71.3,m:'rose'}) for shorter songs.
   $film = Join-Path $proj 'film.js'
   if (Test-Path -LiteralPath $film) {
-    $js = Get-Content -LiteralPath $film -Raw
+    $js = Read-Utf8 $film
     $before = $js
     $esc = [regex]::Escape($oldDur)
-    $js = $js -replace ('(\|\|\{a:)' + $esc + '(\}\)\.)a'), ('${1}' + $durText + '${2}a')
-    $js = $js -replace (',0,' + $esc + '\)'), (',0,' + $durText + ')')
-    # optional per-scene end key for shorter songs (add e:<end time> to an SC entry, e.g. {a:69.2,e:71.3,m:'rose'}):
-    # past that key the camera simply holds the scene's final frame (the end of the song lands there).
-    $oldCam = 'const i=at(t),s=SC[i],e=(SC[i+1]||{a:' + $durText + '}).a,u=t-s.a,n=cl(u/(e-s.a)),'
-    $newCam = 'const i=at(t),s=SC[i],e=(SC[i+1]||{a:' + $durText + '}).a,u=Math.min(t-s.a,Math.max(0,((SC[i+1]||0,' + $durText + ').e??2e9)-s.a)),n=cl(u/(e-s.a)),'
+    $js = $js -replace ('(\bcl\(T\+[^,\r\n]+,0,)' + $esc + '\)'), ('${1}' + $durText + ')')
+    # End the sky camera move at the earlier of the scene's optional end key and the composition cutoff.
+    $oldCam = 'const i=at(t),s=SC[i],e=(SC[i+1]||{a:' + $oldDur + '}).a,u=t-s.a,n=cl(u/(e-s.a)),'
+    $newCam = ('const i=at(t),s=SC[i],e=SC[i+1]?.a??{0},stop=Math.min(e,s.e??Infinity,{0}),u=cl(t-s.a,0,Math.max(0,stop-s.a)),n=cl(u/Math.max(1e-6,stop-s.a)),' -f $durText)
     $js = $js.Replace($oldCam, $newCam)
-    # the long drift of scene 13 must not run after the song ends
-    $js = $js -replace '(i===13\?-3\*u)(:0;)', ('$1*Math.min(1,Math.max(0,({0}-t)/1.2))$2' -f $durText)
-    if ($js -ne $before) { Set-Content -LiteralPath $film -Value $js -Encoding UTF8 -NoNewline; Say "film.js: end times -> $durText" }
-    else { Say "film.js: no known end-time pattern found; edit the ends by hand." 'Yellow' }
-    $hits = ([regex]::Matches($js, $esc)).Count
-    if ($hits -gt 0) { Say "WARNING: film.js still mentions $oldDur in $hits place(s). Check them." 'Yellow' }
+    if ($Which -eq 'sky') { $js = $js.Replace('if(i<18&&e-t<.24)', ('if(i<18&&e<{0}&&e-t<.24)' -f $durText)) }
+    if ($js -ne $before) { Write-Utf8 $film $js; Say "film.js: end times -> $durText" }
+    if ($js -notmatch ('cl\(T\+[^,\r\n]+,0,' + [regex]::Escape($durText) + '\)')) {
+      Say "WARNING: check the end-time clamp in film.js." 'Yellow'
+    }
   } else { Say "film.js not found; skipped end-time fix." 'Yellow' }
 
+  Write-Utf8 (Join-Path $proj 'index.html') $html
+  Say "index.html: data-duration -> $durText (both places)"
   Say "Project ready: $proj" 'Green'
   Say "Next: write your scenes/words in film.js, then: scripts\render.ps1 stills -Name $Project" 'Green'
   return $proj
@@ -164,56 +179,62 @@ function Invoke-New([string]$Project, [string]$SongPath, [string]$Which, [double
 function Get-SceneTimes([string]$Proj) {
   $film = Join-Path $Proj 'film.js'
   if (-not (Test-Path -LiteralPath $film)) { Fail "No film.js in $Proj" }
-  $text = Get-Content -LiteralPath $film -Raw
-  # the sky template keeps its scene list in SC; the city template splits it over SHOTS/GK/BK/PH
-  if ($text -match 'const SC=\[\{a:' -or $text -match 'const at=t=>\{let i=1;while\(i<SC\.length') {
-    $ts = Get-SkyScenes $film
-    $dur = if ($text -match 'cl\(T\+[^,]+,0,([0-9.]+)\)') { [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) } else { 0 }
-    $out = @()
-    $ends = @([regex]::Matches($text.Substring($text.IndexOf('const SC=[')), '\{a:[0-9.]+(?:,e:([0-9.]+))?,m:') | ForEach-Object { if ($_.Groups[1].Success) { [double]::Parse($_.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture) } else { -1 } })
-    for ($i = 0; $i -lt $ts.Count; $i++) {
-      $a = $ts[$i]
-      $isLast = ($i -eq $ts.Count - 1)
-      $natural = if (-not $isLast) { $ts[$i + 1] } elseif ($dur -gt $a) { $dur } else { $a + 1.5 }
-      $own = if ($i -lt $ends.Count) { $ends[$i] } else { -1 }
-      if ($own -gt $a -and ($isLast -or $own -lt $natural)) { $natural = $own }
-      $out += [pscustomobject]@{ N = $i; Start = $a; End = $natural; Mid = [Math]::Round(($a + $natural) / 2, 2); Last = $isLast }
+  $text = Read-Utf8 $film
+  $duration = Get-CompositionSeconds $Proj
+  $sky = [regex]::Match($text, '(?s)const SC\s*=\s*\[(.*?)\]\s*;\s*const at\b')
+  if ($sky.Success) {
+    $scenes = [regex]::Matches($sky.Groups[1].Value, '\{\s*a:\s*([0-9.]+)\s*,\s*(?:e:\s*([0-9.]+)\s*,\s*)?m:')
+    for ($i = 0; $i -lt $scenes.Count; $i++) {
+      $start = [double]$scenes[$i].Groups[1].Value
+      if ($start -ge $duration) { break }
+      $end = $duration
+      if ($i + 1 -lt $scenes.Count) { $end = [Math]::Min($end, [double]$scenes[$i + 1].Groups[1].Value) }
+      $ownEnd = $scenes[$i].Groups[2]
+      if ($ownEnd.Success -and [double]$ownEnd.Value -gt $start) { $end = [Math]::Min($end, [double]$ownEnd.Value) }
+      [pscustomobject]@{ N = $i; Start = $start; End = $end; Mid = ($start + $end) / 2 }
     }
-    return $out
+    return
   }
-  elseif ($text -match 'const SHOTS=\[') {
-    $i = $text.IndexOf('const SHOTS=['); $j = $text.IndexOf('function camAt', $i)
-    $re = [regex]'drift\(\s*([0-9.]+)\s*,\s*([0-9.]+)|a:\s*([0-9.]+)\s*,\s*b:\s*([0-9.]+)'
-    $out = @(); $n = 0
-    foreach ($m in $re.Matches($text.Substring($i, $j - $i))) {
-      $a = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[3].Value }
-      $b = if ($m.Groups[2].Success) { $m.Groups[2].Value } else { $m.Groups[4].Value }
-      $out += [pscustomobject]@{ N = $n; Start = [double]$a; End = [double]$b; Mid = [Math]::Round(([double]$a + [double]$b) / 2, 2) }; $n++
+
+  $city = [regex]::Match($text, '(?s)const SHOTS\s*=\s*\[(.*?)\]\s*;\s*function camAt\b')
+  if ($city.Success) {
+    $shots = [regex]::Matches($city.Groups[1].Value, '(?:drift\(\s*|\{\s*a:\s*)([0-9.]+)\s*,\s*(?:b:\s*)?([0-9.]+)')
+    for ($i = 0; $i -lt $shots.Count; $i++) {
+      $start = [double]$shots[$i].Groups[1].Value
+      if ($start -ge $duration) { break }
+      $end = [Math]::Min($duration, [double]$shots[$i].Groups[2].Value)
+      [pscustomobject]@{ N = $i; Start = $start; End = $end; Mid = ($start + $end) / 2 }
     }
-    return $out
   }
-  return @()
 }
 
 function Invoke-List([string]$Project) {
   $proj = Resolve-Project $Project
-  $sc = Get-SceneTimes $proj
+  $sc = @(Get-SceneTimes $proj)
   if (-not $sc.Count) { Say "No scenes found in film.js." 'Yellow'; return }
   foreach ($s in $sc) { Write-Host ("scene {0,2}  {1,6:0.00}s -> {2,6:0.00}s   mid {3,6:0.00}s" -f $s.N, $s.Start, $s.End, $s.Mid) }
-  Say ("{0} scenes. Use: scripts\render.ps1 stills -Name {1} -Times ""{2}""" -f $sc.Count, $Project, (($sc | ForEach-Object { $_.Mid }) -join ',')) 'Green'
+  Say ("{0} scenes. Use: scripts\render.ps1 stills -Name {1} -Times ""{2}""" -f $sc.Count, $Project, (Format-At @($sc | ForEach-Object { $_.Mid }))) 'Green'
 }
 
 # npx hyperframes snapshot -> PNGs in $OutDir; returns the list of PNG paths in order.
 function Invoke-Snapshot([string]$Proj, [string]$At, [string]$OutDir) {
   if (Test-Path -LiteralPath $OutDir) { Remove-Item -LiteralPath $OutDir -Recurse -Force }
   New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-  $log = "$OutDir.log"
-  Set-Content -LiteralPath $log -Value '' -Encoding UTF8
+  $snapLog = "$OutDir.log"
+  Set-Content -LiteralPath $snapLog -Value '' -Encoding UTF8
   $hfArgs = @('--yes', 'hyperframes', 'snapshot', $Proj, '--no-end', '--at', $At, '-o', $OutDir, '--timeout', '170000')
-  Invoke-Logged 'npx' $hfArgs 'hyperframes snapshot' $log
+  # Use a single browser run so HyperFrames does not leave a warm process behind after automation.
+  $oldWarmCheck = $env:HYPERFRAMES_NO_WARM_CHECK
+  $env:HYPERFRAMES_NO_WARM_CHECK = '1'
+  try {
+    Invoke-Logged 'npx' $hfArgs 'hyperframes snapshot' $snapLog
+  }
+  finally {
+    $env:HYPERFRAMES_NO_WARM_CHECK = $oldWarmCheck
+  }
   $pngs = @(Get-ChildItem -LiteralPath $OutDir -Filter 'frame-*.png' | Sort-Object Name | ForEach-Object { $_.FullName })
-  if (-not $pngs.Count) { Fail "snapshot produced no PNGs (log: $log)." }
-  return , $pngs
+  if (-not $pngs.Count) { Fail "snapshot produced no PNGs (log: $snapLog)." }
+  return $pngs
 }
 
 # Tile PNGs into one contact sheet with ffmpeg (works on Windows; no shell glob needed).
@@ -222,17 +243,16 @@ function New-Sheet([string[]]$Pngs, [string]$OutJpg, [int]$Width, [int]$Cols) {
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ("voxel-sheet-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Force -Path $tmp | Out-Null
   try {
-    $list = Join-Path $tmp 'list.txt'
-    $lines = @($Pngs | ForEach-Object { "file '" + ($_ -replace '\\', '/' -replace "'", "'\\''") + "'" })
-    [IO.File]::WriteAllText($list, ($lines -join "`n") + "`n", [Text.Encoding]::ASCII)   # no BOM: ffmpeg's concat demuxer trips on it
-    Write-Host ("DEBUG list:[[" + ([IO.File]::ReadAllText($list)) + "]] count=$($Pngs.Count) first=$($Pngs[0])")
+    $sheetList = Join-Path $tmp 'list.txt'
+    $sheetLines = @($Pngs | ForEach-Object { "file '" + $_.Replace('\', '/').Replace("'", "'\''") + "'" })
+    Write-Utf8 $sheetList (($sheetLines -join "`n") + "`n")
     $rows = [Math]::Ceiling($Pngs.Count / [double]$Cols)
-    $argList = @('-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', $list,
+    $argList = @('-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', $sheetList,
       '-vf', ("scale={0}:-2:flags=lanczos,tile={1}x{2}:padding=4:margin=4:color=white" -f $Width, $Cols, $rows), '-frames:v', '1', '-update', '1', '-q:v', '3', $OutJpg)
-    $logF = Join-Path $tmp 'sheet.log'
-    Set-Content -LiteralPath $logF -Value '' -Encoding UTF8
-    Invoke-Logged 'ffmpeg' $argList 'ffmpeg contact sheet' $logF
-    if (-not (Test-Path -LiteralPath $OutJpg)) { Write-Host ("list.txt was:`n" + (Get-Content -LiteralPath $list -Raw)); Fail "ffmpeg could not build $OutJpg" }
+    $sheetLog = Join-Path $tmp 'sheet.log'
+    Set-Content -LiteralPath $sheetLog -Value '' -Encoding UTF8
+    Invoke-Logged 'ffmpeg' $argList 'ffmpeg contact sheet' $sheetLog
+    if (-not (Test-Path -LiteralPath $OutJpg)) { Fail "ffmpeg could not build $OutJpg (log: $sheetLog)" }
   }
   finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -244,17 +264,14 @@ function Invoke-Stills([string]$Project, [string]$UseTimes) {
   Step "Storyboard stills for $(Split-Path $proj -Leaf)"
   $at = $UseTimes
   if ($at -eq 'seconds') {
-    $dur = Get-MediaSeconds (Join-Path $proj 'assets\song.mp3')
-    $at = Format-At @(1..([Math]::Floor($dur)) | Where-Object { $_ -lt $dur })
+    $dur = Get-CompositionSeconds $proj
+    $at = Format-At @(1..([Math]::Ceiling($dur)) | Where-Object { $_ -lt $dur })
+    if (-not $at) { $at = '0' }
   }
   elseif (-not $at) {
-    $sc = Get-SceneTimes $proj
+    $sc = @(Get-SceneTimes $proj)
     if (-not $sc.Count) { Fail "No scenes found in film.js; pass -Times ""1.5,4,9.2""." }
     $at = Format-At @($sc | ForEach-Object { $_.Mid }); Say ("Using one still per scene ({0} scenes)." -f $sc.Count)
-    $dropped = @($sc | Where-Object { $_.Last -and ($_.End - $_.Start) -lt 1.0 })
-    if ($dropped.Count) {
-      Say ("The song ends inside scene {0}, which the template gives only {1:0.00}s (too short to see). Fix it, e.g. shorten that scene: add e:<end time> to its SC entry in film.js." -f $dropped[0].N, ($dropped[0].End - $dropped[0].Start)) 'Yellow'
-    }
   }
   $out = Join-Path $proj 'stills_storyboard'
   Copy-Item -LiteralPath (Join-Path $proj 'film.js') -Destination (Join-Path $proj 'film.js.bak') -Force
@@ -269,8 +286,9 @@ function Invoke-Stills([string]$Project, [string]$UseTimes) {
 function Invoke-Check([string]$Project) {
   $proj = Resolve-Project $Project
   Step "One still per second for $(Split-Path $proj -Leaf)"
-  $dur = Get-MediaSeconds (Join-Path $proj 'assets\song.mp3')
-  $at = Format-At @(0..([Math]::Floor($dur - 0.001)) | ForEach-Object { [double]$_ + 0.5 })
+  $dur = Get-CompositionSeconds $proj
+  $at = Format-At @(0..([Math]::Ceiling($dur) - 1) | ForEach-Object { [double]$_ + 0.5 } | Where-Object { $_ -lt $dur })
+  if (-not $at) { $at = Format-At ($dur / 2) }
   $out = Join-Path $proj 'stills_check'
   Copy-Item -LiteralPath (Join-Path $proj 'film.js') -Destination (Join-Path $proj 'film.js.bak') -Force
   $pngs = Invoke-Snapshot $proj $at $out
@@ -282,7 +300,7 @@ function Invoke-Check([string]$Project) {
 }
 
 # Verify the rendered mp4 against the song: length, size, audio, black frames. Make the small share copy.
-function Test-Rendered([string]$Project, [string]$Video) {
+function Test-Rendered([string]$Project, [string]$Video, [double]$WantDur) {
   Step "Verify $(Split-Path $Video -Leaf)"
   $song = Join-Path $Project 'assets\song.mp3'
   $vDur = Get-MediaSeconds $Video
@@ -291,20 +309,26 @@ function Test-Rendered([string]$Project, [string]$Video) {
   $aStream = & ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 $Video
   $size = (Get-Item -LiteralPath $Video).Length
   $ok = $true
-  Write-Host ("  video   : {0}  ({1}x, {2:0.0} MB)" -f ("$vStream" -replace '\s+$', ''), $vDur.ToString('0.00'), ($size / 1MB))
+  Write-Host ("  video   : {0}  ({1:0.00} s, {2:0.0} MB)" -f $vStream, $vDur, ($size / 1MB))
   Write-Host ("  audio   : {0}" -f ($(if ($aStream) { "$aStream" -replace '\s+$', '' } else { 'NONE' })))
   Write-Host ("  song    : {0:0.00} s" -f $sDur)
+  if (-not $vStream) { Say "  FAIL: no video stream." 'Red'; $ok = $false }
   if (-not $aStream) { Say "  FAIL: no audio stream." 'Red'; $ok = $false }
-  if ($sDur -gt 0 -and [Math]::Abs($vDur - $sDur) -gt 0.5) { Say ("  WARN: video {0:0.00}s vs song {1:0.00}s (diff {2:0.00}s)" -f $vDur, $sDur, ($vDur - $sDur)) 'Yellow' }
+  if ([Math]::Abs($vDur - $WantDur) -gt 0.5) {
+    Say ("  FAIL: video is {0:0.00}s, expected {1:0.00}s." -f $vDur, $WantDur) 'Red'
+    $ok = $false
+  }
 
   # audio levels of the video vs the song (mean / max volume)
-  $va = & ffmpeg -hide_banner -nostats -i $Video -map 0:a:0 -af volumedetect -f null NUL 2>&1 | Out-String
-  $sa = if ($sDur -gt 0) { & ffmpeg -hide_banner -nostats -i $song -af volumedetect -f null NUL 2>&1 | Out-String } else { '' }
-  $meanV = [regex]::Match($va, 'mean_volume:\s*(-?[0-9.]+)').Groups[1].Value
-  $maxV = [regex]::Match($va, 'max_volume:\s*(-?[0-9.]+)').Groups[1].Value
+  $va = if ($aStream) { & ffmpeg -hide_banner -nostats -i $Video -map 0:a:0 -af volumedetect -f null NUL 2>&1 | Out-String } else { '' }
+  $sa = if ($sDur -gt 0) { & ffmpeg -hide_banner -nostats -i $song -map 0:a:0 -t (Format-At $WantDur) -af volumedetect -f null NUL 2>&1 | Out-String } else { '' }
+  $mv = @([regex]::Matches($va, 'mean_volume:\s*(-?[0-9.]+)') | ForEach-Object { $_.Groups[1].Value })
+  $xv = @([regex]::Matches($va, 'max_volume:\s*(-?[0-9.]+)') | ForEach-Object { $_.Groups[1].Value })
+  $meanV = if ($mv.Count) { $mv[-1] } else { '' }
+  $maxV = if ($xv.Count) { $xv[$xv.Count - 1] } else { '' }
   $meanS = [regex]::Match($sa, 'mean_volume:\s*(-?[0-9.]+)').Groups[1].Value
   Write-Host ("  volume  : video mean {0} dB / max {1} dB; song mean {2} dB" -f $meanV, $maxV, $meanS)
-  if ($meanV -and [double]$meanV -lt -55) { Say "  FAIL: the audio is (almost) silent." 'Red'; $ok = $false }
+  if ($aStream -and (-not $meanV -or [double]$meanV -lt -55)) { Say "  FAIL: the audio level is missing or almost silent." 'Red'; $ok = $false }
   elseif ($meanS -and [Math]::Abs([double]$meanV - [double]$meanS) -gt 6) { Say "  WARN: video audio is >6 dB off the song (check the mix)." 'Yellow' }
 
   # black frames (blackdetect on a downscaled copy keeps it fast)
@@ -312,6 +336,7 @@ function Test-Rendered([string]$Project, [string]$Video) {
   $black = @([regex]::Matches($bd, 'black_start:\s*([0-9.]+)\s+black_end:\s*([0-9.]+)') | ForEach-Object { "{0:0.0}-{1:0.0}s" -f [double]$_.Groups[1].Value, [double]$_.Groups[2].Value })
   if ($black.Count) { Say ("  WARN: black frames at {0} (a blank white page in stills = script error)." -f ($black -join ', ')) 'Yellow' }
   else { Write-Host "  black   : none" }
+  if (-not $ok) { Fail "The render has problems (see FAIL lines above)." }
 
   Step "Small copy for sharing (crf 24)"
   $share = [IO.Path]::ChangeExtension($Video, $null).TrimEnd('.') + '_share.mp4'
@@ -319,7 +344,6 @@ function Test-Rendered([string]$Project, [string]$Video) {
   Set-Content -LiteralPath $logShare -Value '' -Encoding UTF8
   Invoke-Logged 'ffmpeg' @('-v', 'error', '-y', '-i', $Video, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', $share) 'ffmpeg share copy' $logShare
   Say ("{0} ({1:0.0} MB)" -f $share, ((Get-Item -LiteralPath $share).Length / 1MB)) 'Green'
-  if (-not $ok) { Fail "The render has problems (see FAIL lines above)." }
   return $share
 }
 
@@ -340,14 +364,21 @@ function Invoke-Render([string]$Project, [switch]$Forced, [switch]$Confirmed) {
   Need-Tool 'ffprobe' 'Install FFmpeg (includes ffprobe): winget install Gyan.FFmpeg'
   $video = Join-Path (Split-Path $proj -Parent) ((Split-Path $proj -Leaf) + '.mp4')
   $logR = Join-Path $proj 'render.log'
+  # the mp4 duration must match the composition's data-duration (index.html), not the raw mp3
+  $wantDur = Get-CompositionSeconds $proj
   Set-Content -LiteralPath $logR -Value '' -Encoding UTF8
+  # These canvas films are heavy (10 jittered sub-frames per frame, 1080x1920): a single seek can keep the
+  # page busy for well over HyperFrames' default 45 s capture-calibration window, which fails with
+  # CAPTURE_PAGE_BUSY even though stills render fine. Give the page up to 4 minutes per answer.
+  $oldBusy = $env:PRODUCER_PAGE_UNRESPONSIVE_TIMEOUT_MS
+  $env:PRODUCER_PAGE_UNRESPONSIVE_TIMEOUT_MS = '240000'
   Push-Location -LiteralPath $proj
   try {
     Invoke-Logged 'npx' @('--yes', 'hyperframes', 'render', '--fps', '30', '--quality', 'high', '-o', $video) 'hyperframes render' $logR
   }
-  finally { Pop-Location }
+  finally { Pop-Location; $env:PRODUCER_PAGE_UNRESPONSIVE_TIMEOUT_MS = $oldBusy }
   if (-not (Test-Path -LiteralPath $video)) { Fail "Render finished but '$video' was not written." }
-  $share = Test-Rendered $proj $video
+  $share = Test-Rendered $proj $video $wantDur
   Say ("Done. Video: {0}   Share copy: {1}" -f $video, $share) 'Green'
   return $video
 }
@@ -362,12 +393,12 @@ switch ($Command) {
   'render' { [void](Invoke-Render $Name -Forced:$Force -Confirmed:$Yes) }
   'flow'   {
     $p = Invoke-New $Name $Song $Template $Duration
-    [void](Invoke-Stills $p $null)
+    [void](Invoke-Stills $p $Times)
     Say "Storyboard is in storyboard.jpg. Show it, wait for approval, then render." 'Yellow'
   }
   'all'    {
     $p = Invoke-New $Name $Song $Template $Duration
-    [void](Invoke-Stills $p $null)
+    [void](Invoke-Stills $p $Times)
     [void](Invoke-Check $p)
     [void](Invoke-Render $p -Forced:$Force -Confirmed:$Yes)
   }

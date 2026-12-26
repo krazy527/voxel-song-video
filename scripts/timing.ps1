@@ -90,8 +90,21 @@ Step "Transcribe '$([IO.Path]::GetFileName($Song))' (language: $Lang)"
 Say "Demucs + faster-whisper on CPU: can take several minutes for a 1-minute song." 'Yellow'
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $words = Join-Path $OutDir 'words.txt'
-& $vpy $script $Song $Lang $OutDir 2>&1 | Tee-Object -FilePath $words | ForEach-Object { Write-Host $_ }
-if ($LASTEXITCODE -ne 0) { Fail "transcribe.py failed (log: $words)" }
+# Python emits progress on stderr. Check its exit status after both output streams have been saved.
+$oldErrorPreference = $ErrorActionPreference
+$oldConsoleEncoding = [Console]::OutputEncoding
+try {
+  $ErrorActionPreference = 'Continue'
+  [Console]::OutputEncoding = [Text.Encoding]::UTF8
+  & $vpy -X utf8 -u $script $Song $Lang $OutDir 2>&1 |
+    ForEach-Object { $_.ToString() } |
+    Tee-Object -FilePath $words |
+    ForEach-Object { Write-Host $_ }
+  if ($LASTEXITCODE -ne 0) { Fail "transcribe.py failed (log: $words)" }
+} finally {
+  [Console]::OutputEncoding = $oldConsoleEncoding
+  $ErrorActionPreference = $oldErrorPreference
+}
 Step "Done"
 Say "Word timings: $words" 'Green'
 Say "Compare the VOCALS and FULL MIX passes; where they differ, ask the person for the lyric. Spelling comes from their lyrics, time from this file." 'Green'

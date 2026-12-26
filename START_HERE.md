@@ -4,6 +4,8 @@ Neeche ke steps ek ek karke karo. Har step mein ek prompt hai: use copy karo, Cl
 
 **Poora raasta:** skills install > videos download > videos decode > apna gaana do > main prompt > storyboard > changes > render > video tayyar
 
+Windows par project setup, storyboard, frame checks aur render ke PowerShell commands [automation guide](scripts/README-automation.md) mein hain.
+
 **Sirf phone hai?** Sabse neeche "Phone se kaise banayein (Muse app)" wala hissa dekho.
 
 **Pehle se chahiye:** computer par Claude Code (desktop app) aur uska paid plan, aur lagbhag 5 GB khaali jagah. Ye Mac par test hua hai. Windows par Claude ko bata dena ki aap Windows par ho.
